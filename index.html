@@ -398,15 +398,26 @@ const QUESTION_TYPES = [
 // ============================================================
 //  GOOGLE SHEETS API
 // ============================================================
-const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbwGJ9WvJ4-H5i07sgDNO9DIcQNdHupKovARFYjEFzVttAkiw8gf7uqpMe4SLJnrTuikjQ/exec';
+const APPS_SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxR7sElzlc-ZahX4XNb_zlIiK2A1kHdUiDMCB-npRPjEnk406mf_0sfDMU_tEtaGGZ71w/exec';
 
 async function apiCall(action, params={}){
   const url=new URL(APPS_SCRIPT_URL);
   url.searchParams.set('action',action);
+  if(state.adminToken) url.searchParams.set('token',state.adminToken);   // admin bearer; ignored by open actions
   Object.entries(params).forEach(([k,v])=>url.searchParams.set(k,String(v)));
   const resp=await fetch(url.toString());
   return resp.json();
 }
+// POST for admin login / admin management (text/plain body → no CORS preflight).
+async function apiPost(action, body={}){
+  const resp=await fetch(APPS_SCRIPT_URL,{method:'POST',
+    body:JSON.stringify({action,...(state.adminToken?{token:state.adminToken}:{}),...body})});
+  return resp.json();
+}
+// Tiny DOM/escape helpers for the admin panels. (A function-local `esc` exists
+// inside the reference popup; this global is separate and does not clash.)
+function $(id){return document.getElementById(id);}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 
 // ============================================================
 //  STATE
@@ -427,7 +438,12 @@ let state = {
   results:[],
   activeQuiz:null,
   currentQ:0,
-  userAnswers:{}
+  userAnswers:{},
+  adminToken:null,
+  adminId:'',
+  adminRole:'',
+  accessList:[],
+  adminsList:[]
 };
 
 const LANG = {
@@ -1580,19 +1596,28 @@ function setMode(m){
   renderMain();
 }
 
-function setView(v){state.view=v;renderSidebar();renderMain();}
+function setView(v){state.view=v;renderSidebar();renderMain();if(v==='access')loadAccess();if(v==='admins')loadAdmins();}
 
 function renderSidebar(){
   const sb=document.getElementById('sidebar');
   if(state.mode==='admin'){
-    sb.innerHTML=`
+    if(!state.adminToken){
+      sb.innerHTML=`<div class="section-label">Administration</div><a class="active"><i class="fas fa-lock"></i> Admin sign-in</a>`;
+      return;
+    }
+    let nav=`
       <div class="section-label">Administration</div>
       <a class="${state.view==='dashboard'?'active':''}" onclick="setView('dashboard')"><i class="fas fa-chart-pie"></i> Dashboard</a>
       <a class="${state.view==='documents'?'active':''}" onclick="setView('documents')"><i class="fas fa-file-pdf"></i> Source Documents</a>
       <a class="${state.view==='questionbank'?'active':''}" onclick="setView('questionbank')"><i class="fas fa-database"></i> Question Bank</a>
       <a class="${state.view==='matrix'?'active':''}" onclick="setView('matrix')"><i class="fas fa-table-cells"></i> Quiz Matrix</a>
       <a class="${state.view==='reports'?'active':''}" onclick="setView('reports')"><i class="fas fa-chart-bar"></i> Reports</a>
-    `;
+      <a class="${state.view==='access'?'active':''}" onclick="setView('access')"><i class="fas fa-id-card"></i> Access</a>`;
+    if(state.adminRole==='super') nav+=`
+      <a class="${state.view==='admins'?'active':''}" onclick="setView('admins')"><i class="fas fa-user-gear"></i> Admins</a>`;
+    nav+=`
+      <a onclick="adminLogout()" style="margin-top:18px"><i class="fas fa-right-from-bracket"></i> Log out${state.adminId?' ('+esc(state.adminId)+')':''}</a>`;
+    sb.innerHTML=nav;
   } else {
     if(!state.currentUser){
       if(state.view==='login') sb.innerHTML=`<div class="section-label">${t('seafarer')}</div><a class="active"><i class="fas fa-sign-in-alt"></i> ${t('login_welcome')}</a>`;
@@ -1613,12 +1638,15 @@ function renderSidebar(){
 // ============================================================
 function renderMain(){
   const m=document.getElementById('main');
+  if(state.mode==='admin' && !state.adminToken){ m.innerHTML=renderAdminLogin(); return; }
   switch(state.view){
     case 'dashboard': m.innerHTML=renderDashboard();break;
     case 'documents': m.innerHTML=renderDocuments();break;
     case 'questionbank': m.innerHTML=renderQuestionBank();break;
     case 'matrix': m.innerHTML=renderMatrix();break;
     case 'reports': m.innerHTML=renderReports();break;
+    case 'access': m.innerHTML=renderAccess();break;
+    case 'admins': m.innerHTML=renderAdmins();break;
     case 'login': m.innerHTML=renderLogin();break;
     case 'returning': m.innerHTML=renderReturning();break;
     case 'register': m.innerHTML=renderRegistration();break;
@@ -2194,7 +2222,7 @@ async function persistBankBulk(docId,upserts,deleteIds){
     const resp=await fetch(APPS_SCRIPT_URL,{
       method:'POST',
       // No custom headers → text/plain → no CORS preflight (Apps Script can't answer one).
-      body:JSON.stringify({action:'saveQuestions',docId,upserts:upserts||[],deletes:deleteIds||[]})
+      body:JSON.stringify({action:'saveQuestions',token:state.adminToken||'',docId,upserts:upserts||[],deletes:deleteIds||[]})
     });
     const res=await resp.json();
     if(res&&res.status==='error') console.warn('Persist bank API:',res.message);
@@ -2260,6 +2288,156 @@ function mapDbResult(row){
     date:String(row.date||'').slice(0,10),
     answers:{}
   };
+}
+
+// ============================================================
+//  ADMIN — SIGN IN + ACCESS CONTROL  (same model as Screening)
+// ============================================================
+function renderAdminLogin(){
+  return `<div style="max-width:420px;margin:48px auto;">
+    <div class="login-logo" style="text-align:center;margin-bottom:6px;">seaverse</div>
+    <div style="text-align:center;color:var(--text2);font-size:13px;margin-bottom:22px;">PJF Admin</div>
+    <div class="card">
+      <h2 style="font-family:var(--font-d);font-size:20px;margin-bottom:6px;">Admin sign in</h2>
+      <p class="desc" style="margin-bottom:16px;">Enter your administrator credentials to manage access, questions and reports.</p>
+      <div class="form-group"><label>Admin ID</label>
+        <input id="adminUser" autocomplete="username" value="${esc(state.adminId||'')}" onkeydown="if(event.key==='Enter')doAdminLogin()"></div>
+      <div class="form-group"><label>Password</label>
+        <input id="adminPass" type="password" autocomplete="current-password" onkeydown="if(event.key==='Enter')doAdminLogin()"></div>
+      <button class="btn btn-primary" id="adminLoginBtn" style="width:100%;justify-content:center;" onclick="doAdminLogin()">Sign in</button>
+    </div>
+  </div>`;
+}
+async function doAdminLogin(){
+  const adminId=($('adminUser').value||'').trim();
+  const password=$('adminPass').value||'';
+  if(!adminId||!password){alert('Enter your admin ID and password.');return;}
+  const btn=$('adminLoginBtn'); if(btn){btn.disabled=true;btn.textContent='Signing in…';}
+  let res=null; try{res=await apiPost('adminLogin',{adminId,password});}catch(e){}
+  if(res&&res.status==='ok'&&res.token){
+    state.adminToken=res.token; state.adminId=res.adminId||adminId; state.adminRole=res.role||'sub';
+    state.view='dashboard';
+    renderSidebar(); renderMain();
+    loadResults(); loadAccess(); if(state.adminRole==='super')loadAdmins();
+    return;
+  }
+  if(btn){btn.disabled=false;btn.textContent='Sign in';}
+  alert(res&&res.status==='locked'?'Too many failed attempts. Please wait a few minutes and try again.':
+        res&&res.status==='denied'?'Incorrect admin ID or password.':
+        'Could not reach the server. Please try again.');
+}
+function adminLogout(){ try{apiCall('adminLogout');}catch(e){} state.adminToken=null; state.adminRole=''; state.view='dashboard'; renderSidebar(); renderMain(); }
+
+// ---- access provisioning (admin) -------------------------------------------
+async function loadAccess(){
+  try{ const res=await apiCall('listAccess');
+    if(res&&res.status==='unauthorized'){ state.adminToken=null; renderSidebar(); renderMain(); return; }
+    if(res&&res.status==='ok'&&Array.isArray(res.access)){ state.accessList=res.access; if(state.mode==='admin'&&state.view==='access') renderMain(); }
+  }catch(e){}
+}
+function renderAccess(){
+  const rows=state.accessList||[], now=Date.now();
+  const list=rows.length?rows.map(a=>{
+    const exp=Date.parse(a.validUntil), expired=!isNaN(exp)&&now>exp;
+    const left=Math.max(0,(a.allowed||0)-(a.used||0)), st=String(a.status||'').toLowerCase();
+    const badge=st!=='active'?'<span class="badge pending">disabled</span>':expired?'<span class="badge draft">expired</span>':left<=0?'<span class="badge pending">used up</span>':'<span class="badge active">active</span>';
+    return `<tr>
+      <td style="padding:10px;"><b>${esc(a.ppCdc||'')}</b>${a.empId?'<div style="color:var(--text2);font-size:11px;">'+esc(a.empId)+'</div>':''}</td>
+      <td style="padding:10px;">${esc(String(a.used||0))}/${esc(String(a.allowed||0))}</td>
+      <td style="padding:10px;">${esc(String(a.validUntil||'').slice(0,10))}</td>
+      <td style="padding:10px;">${badge}</td>
+      <td style="padding:10px;white-space:nowrap;">
+        <button class="btn btn-secondary" style="padding:5px 9px;" onclick="resetSeafarer('${esc(a.ppCdc)}')" title="Reset attempts used to 0"><i class="fas fa-rotate-left"></i></button>
+        ${st==='active'?`<button class="btn btn-secondary" style="padding:5px 9px;" onclick="setSeafarerStatus('${esc(a.ppCdc)}','disabled')" title="Disable"><i class="fas fa-ban"></i></button>`:`<button class="btn btn-secondary" style="padding:5px 9px;" onclick="setSeafarerStatus('${esc(a.ppCdc)}','active')" title="Enable"><i class="fas fa-check"></i></button>`}
+      </td></tr>`;}).join(''):'<tr><td colspan="5" style="padding:16px;text-align:center;color:var(--text2);">No seafarers provisioned yet.</td></tr>';
+  return `<h1 style="font-family:var(--font-d);font-size:26px;margin-bottom:4px;">Access</h1>
+    <p style="color:var(--text2);font-size:13px;margin-bottom:20px;">Provision seafarers for PJF &mdash; each is granted a set number of restart cycles, valid for a fixed period. Candidates sign in with their PP#/CDC# (or Employee ID).</p>
+    <div class="card" style="margin-bottom:16px;">
+      <h2 style="font-family:var(--font-d);font-size:18px;margin-bottom:12px;">Provision a seafarer</h2>
+      <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;">
+        <div class="form-group" style="flex:1;min-width:180px;margin:0;"><label>PP# / CDC#</label><input id="prov_pp" placeholder="Passport or CDC number"></div>
+        <div class="form-group" style="flex:1;min-width:150px;margin:0;"><label>Employee ID <span style="color:var(--text2);">(optional)</span></label><input id="prov_emp" placeholder="If available"></div>
+        <div class="form-group" style="width:120px;margin:0;"><label>Attempts</label><input id="prov_att" type="number" min="1" max="10" value="3"></div>
+        <div class="form-group" style="width:120px;margin:0;"><label>Valid (days)</label><input id="prov_days" type="number" min="1" max="365" value="90"></div>
+        <button class="btn btn-primary" onclick="provisionSeafarer()"><i class="fas fa-user-plus"></i> Provision</button>
+      </div>
+      <p style="color:var(--text2);margin-top:10px;font-size:12.5px;">Re-provisioning an existing PP#/CDC# grants a fresh set of attempts and a new validity window.</p>
+    </div>
+    <div class="card" style="padding:0;overflow:auto;"><table style="width:100%;border-collapse:collapse;">
+      <thead><tr><th style="text-align:left;padding:10px;">PP# / CDC#</th><th style="text-align:left;padding:10px;">Cycles</th><th style="text-align:left;padding:10px;">Valid until</th><th style="text-align:left;padding:10px;">Status</th><th></th></tr></thead>
+      <tbody>${list}</tbody></table></div>`;
+}
+async function provisionSeafarer(){
+  const ppCdc=($('prov_pp').value||'').trim(), empId=($('prov_emp').value||'').trim();
+  const attempts=Number($('prov_att').value||0), validityDays=Number($('prov_days').value||0);
+  if(!ppCdc){alert('Enter the PP#/CDC#.');return;}
+  if(!(attempts>=1)){alert('Attempts must be at least 1.');return;}
+  if(!(validityDays>=1)){alert('Validity must be at least 1 day.');return;}
+  const res=await apiCall('provisionSeafarer',{ppCdc,empId,attempts,validityDays}).catch(()=>null);
+  if(res&&res.status==='unauthorized'){state.adminToken=null;renderSidebar();renderMain();return;}
+  if(!res||res.status!=='ok'){alert((res&&res.message)||'Could not save. Please try again.');return;}
+  $('prov_pp').value='';$('prov_emp').value='';
+  loadAccess();
+}
+async function resetSeafarer(ppCdc){
+  if(!confirm('Reset attempts used for '+ppCdc+' back to 0?'))return;
+  const res=await apiCall('resetAttempts',{ppCdc}).catch(()=>null);
+  if(res&&res.status==='unauthorized'){state.adminToken=null;renderSidebar();renderMain();return;}
+  loadAccess();
+}
+async function setSeafarerStatus(ppCdc,status){
+  const res=await apiCall('setStatus',{ppCdc,status}).catch(()=>null);
+  if(res&&res.status==='unauthorized'){state.adminToken=null;renderSidebar();renderMain();return;}
+  loadAccess();
+}
+// ---- admin management (super-admin only) -----------------------------------
+async function loadAdmins(){
+  try{ const res=await apiCall('listAdmins');
+    if(res&&res.status==='unauthorized'){state.adminToken=null;state.adminRole='';renderSidebar();renderMain();return;}
+    if(res&&res.status==='ok'&&Array.isArray(res.admins)){ state.adminsList=res.admins; if(state.mode==='admin'&&state.view==='admins') renderMain(); }
+  }catch(e){}
+}
+function renderAdmins(){
+  const rows=state.adminsList||[];
+  const list=rows.length?rows.map(a=>{
+    const me=String(a.adminId)===String(state.adminId);
+    const badge=a.role==='super'?'<span class="badge active">super</span>':'<span class="badge pending">sub</span>';
+    return `<tr>
+      <td style="padding:10px;"><b>${esc(a.adminId)}</b>${me?' <span style="color:var(--text2);font-size:11px;">(you)</span>':''}</td>
+      <td style="padding:10px;">${badge}</td>
+      <td style="padding:10px;white-space:nowrap;">${me?'':`<button class="btn btn-secondary" style="padding:5px 9px;" onclick="deleteAdminUser('${esc(a.adminId)}')" title="Remove admin"><i class="fas fa-user-minus"></i> Remove</button>`}</td>
+    </tr>`;}).join(''):'<tr><td colspan="3" style="padding:16px;text-align:center;color:var(--text2);">No admins yet.</td></tr>';
+  return `<h1 style="font-family:var(--font-d);font-size:26px;margin-bottom:4px;">Admins</h1>
+    <p style="color:var(--text2);font-size:13px;margin-bottom:20px;"><b>Super</b> admins manage everyone; <b>sub</b> admins run the tests and reports but cannot manage admins.</p>
+    <div class="card" style="margin-bottom:16px;">
+      <h2 style="font-family:var(--font-d);font-size:18px;margin-bottom:12px;">Add or update an admin</h2>
+      <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;">
+        <div class="form-group" style="flex:1;min-width:150px;margin:0;"><label>Admin ID</label><input id="adm_id" autocomplete="off" placeholder="e.g. jsmith"></div>
+        <div class="form-group" style="flex:1;min-width:150px;margin:0;"><label>Password</label><input id="adm_pw" type="password" autocomplete="new-password" placeholder="Set a password"></div>
+        <div class="form-group" style="width:150px;margin:0;"><label>Role</label><select id="adm_role"><option value="sub">Sub-admin</option><option value="super">Super-admin</option></select></div>
+        <button class="btn btn-primary" onclick="saveAdminUser()"><i class="fas fa-user-plus"></i> Save</button>
+      </div>
+      <p style="color:var(--text2);margin-top:10px;font-size:12.5px;">Using an existing Admin ID resets that admin's password and role.</p>
+    </div>
+    <div class="card" style="padding:0;overflow:auto;"><table style="width:100%;border-collapse:collapse;">
+      <thead><tr><th style="text-align:left;padding:10px;">Admin ID</th><th style="text-align:left;padding:10px;">Role</th><th></th></tr></thead>
+      <tbody>${list}</tbody></table></div>`;
+}
+async function saveAdminUser(){
+  const adminId=($('adm_id').value||'').trim(), password=$('adm_pw').value||'', role=$('adm_role').value||'sub';
+  if(!adminId||!password){alert('Enter an admin ID and a password.');return;}
+  const res=await apiPost('manageAdmin',{adminId,password,role}).catch(()=>null);
+  if(res&&res.status==='unauthorized'){state.adminToken=null;state.adminRole='';renderSidebar();renderMain();return;}
+  if(!res||res.status!=='ok'){alert((res&&res.message)||'Could not save. Please try again.');return;}
+  $('adm_id').value='';$('adm_pw').value='';
+  loadAdmins();
+}
+async function deleteAdminUser(adminId){
+  if(!confirm('Remove admin "'+adminId+'"? They will no longer be able to sign in.'))return;
+  const res=await apiPost('deleteAdmin',{adminId}).catch(()=>null);
+  if(res&&res.status==='unauthorized'){state.adminToken=null;state.adminRole='';renderSidebar();renderMain();return;}
+  if(!res||res.status!=='ok'){alert((res&&res.message)||'Could not remove the admin.');return;}
+  loadAdmins();
 }
 
 // ============================================================
