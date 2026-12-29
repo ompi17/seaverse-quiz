@@ -3048,22 +3048,22 @@ function showQuizOptionsModal(docId,lastResult,doc){
 // ============================================================
 //  QUIZ PLAYER
 // ============================================================
-function startQuiz(docId){
+async function startQuiz(docId){
   const doc=state.documents.find(d=>d.id===docId);
   if(!doc) return;
-  const allQs=getQuestionsForDoc(docId);
-  if(allQs.length===0){alert('No questions available for this quiz.');return;}
-  const selected=selectQuizQuestions(allQs,Math.min(doc.presentCount,allQs.length));
-  selected.forEach(q=>{
-    if(q.type==='match'){
-      q._shuffledRight=shuffleArray(q.pairs.map(p=>p.right));
-    } else if(q.type==='seq'){
-      q._shuffledItems=shuffleArray(q.items.map((text,i)=>({text,origIndex:i})));
-    }
-  });
-  state.activeQuiz={docId,doc,questions:selected,startTime:Date.now()};
+  // Server issues the questions (no answer key in the browser) and binds them to a quizToken.
+  const params={docId,sessionId:state.sessionId||''};
+  if(doc.presentCount) params.count=doc.presentCount;
+  let res;
+  try{ res=await apiCall('issueQuiz',params); }
+  catch(e){ alert('Could not load the quiz. Check your connection and try again.'); return; }
+  if(res.status==='denied'){ alert(accessDeniedMsg(res.reason)); return; }
+  if(res.status!=='ok'||!res.questions||!res.questions.length){ alert(res.message||'No questions available for this quiz.'); return; }
+  state.activeQuiz={docId,doc,questions:res.questions,quizToken:res.quizToken,startTime:Date.now()};
   state.currentQ=0;
   state.userAnswers={};
+  // seq starts answered in the order the server issued it; the user reorders the handles.
+  res.questions.forEach(q=>{ if(q.type==='seq') state.userAnswers[q.id]=q.items.map(it=>it.k); });
   document.getElementById('qpTitle').textContent=doc.type+' — '+MANUAL_TYPES[doc.type].name;
   updateQPProgress();
   renderQuizQuestion();
@@ -3083,7 +3083,7 @@ function isQuestionAnswered(q){
   if(ans===undefined) return false;
   if(q.type==='match'){
     if(typeof ans!=='object') return false;
-    return q.pairs.every((_,i)=>ans[i]&&ans[i]!=='');
+    return q.left.every((_,i)=>ans[i]!==undefined&&ans[i]!=='');
   }
   if(q.type==='seq') return true;
   if(ans===''||ans===null) return false;
@@ -3165,41 +3165,40 @@ function selectTF(qId,val){state.userAnswers[qId]=val;renderQuizQuestion();}
 // ---- Match the Following ----
 function renderMatch(q,existing){
   const ans=existing||{};
-  const trP=tq(q.id,'pairs',q.pairs);
-  const rMap={};
-  if(trP!==q.pairs) q.pairs.forEach((p,i)=>{rMap[p.right]=trP[i].right;});
-  return `<div class="match-grid">${q.pairs.map((p,i)=>`
+  // Server shape: left[] prompts + rightOptions[{k,text}] (shuffled); the answer is the chosen handle k.
+  return `<div class="match-grid">${q.left.map((leftText,i)=>`
     <div class="match-row">
-      <div class="match-left">${trP[i].left}</div>
+      <div class="match-left">${leftText}</div>
       <div class="match-arrow"><i class="fas fa-arrow-right"></i></div>
       <select class="match-select" onchange="saveMatch('${q.id}',${i},this.value)">
         <option value="">${t('select_match')}</option>
-        ${q._shuffledRight.map(r=>`<option value="${r}" ${ans[i]===r?'selected':''}>${rMap[r]||r}</option>`).join('')}
+        ${q.rightOptions.map(o=>`<option value="${o.k}" ${ans[i]===o.k?'selected':''}>${o.text}</option>`).join('')}
       </select>
     </div>`).join('')}</div>`;
 }
 function saveMatch(qId,idx,val){
   if(!state.userAnswers[qId]) state.userAnswers[qId]={};
-  state.userAnswers[qId][idx]=val;
+  state.userAnswers[qId][idx]=val===''?undefined:parseInt(val);
   renderQuizQuestion();
 }
 
 // ---- Arrange in Sequence ----
 function renderSeq(q,existing){
-  const items=existing||q._shuffledItems.map(x=>({...x}));
-  if(!existing) state.userAnswers[q.id]=items;
-  const trI=tq(q.id,'items',null);
-  return `<div class="seq-list" id="seqList_${q.id}">${items.map((item,i)=>`
+  // Server shape: items[{k,text}] in issued order; the answer is the handles k in the user's order.
+  const order=existing||q.items.map(it=>it.k);
+  if(!existing) state.userAnswers[q.id]=order;
+  const textByK={}; q.items.forEach(it=>{textByK[it.k]=it.text;});
+  return `<div class="seq-list" id="seqList_${q.id}">${order.map((k,i)=>`
     <div class="seq-item" draggable="true" data-qid="${q.id}" data-idx="${i}"
       ondragstart="seqDragStart(event)" ondragover="seqDragOver(event)" ondragleave="seqDragLeave(event)"
       ondrop="seqDrop(event)" ondragend="seqDragEnd(event)"
       ontouchstart="seqTouchStart(event)" ontouchmove="seqTouchMove(event)" ontouchend="seqTouchEnd(event)">
       <div class="seq-grip"><i class="fas fa-grip-vertical"></i></div>
       <div class="seq-num">${i+1}</div>
-      <div class="seq-text">${trI?trI[item.origIndex]:item.text}</div>
+      <div class="seq-text">${textByK[k]}</div>
       <div class="seq-arrows">
         <button ${i===0?'disabled':''} onclick="event.stopPropagation();moveSeqItem('${q.id}',${i},-1)"><i class="fas fa-arrow-up"></i></button>
-        <button ${i===items.length-1?'disabled':''} onclick="event.stopPropagation();moveSeqItem('${q.id}',${i},1)"><i class="fas fa-arrow-down"></i></button>
+        <button ${i===order.length-1?'disabled':''} onclick="event.stopPropagation();moveSeqItem('${q.id}',${i},1)"><i class="fas fa-arrow-down"></i></button>
       </div>
     </div>`).join('')}</div>`;
 }
@@ -3368,96 +3367,50 @@ function toggleManualMobile(){
 // ============================================================
 //  QUIZ SUBMISSION & RESULTS
 // ============================================================
-function submitQuiz(){
+async function submitQuiz(){
   const quiz=state.activeQuiz;
   if(quiz.questions.some(q=>!isQuestionAnswered(q))){
     renderQuizQuestion();
     return;
   }
-
-  let correct=0;
-  const review=quiz.questions.map(q=>{
-    const ans=state.userAnswers[q.id];
-    let isCorrect=false;
-    switch(q.type){
-      case 'mcq': isCorrect=ans===q.correct;break;
-      case 'tf': isCorrect=ans===q.correct;break;
-      case 'match':{
-        if(ans && typeof ans==='object'){
-          isCorrect=q.pairs.every((p,i)=>ans[i]===p.right);
-        }
-        break;
-      }
-      case 'seq':{
-        if(Array.isArray(ans)){
-          isCorrect=ans.every((item,i)=>item.origIndex===i);
-        }
-        break;
-      }
-    }
-    if(isCorrect) correct++;
-    return {question:q,userAnswer:ans,isCorrect};
-  });
-
-  const score=Math.round(correct/quiz.questions.length*100);
-  const passed=score>=quiz.doc.passPercent;
   const timeTaken=Math.round((Date.now()-quiz.startTime)/1000);
 
-  const result={
-    id:'r_'+Date.now(),
-    userId:state.currentUser?(state.currentUser.empId||state.currentUser.docId||''):'ADMIN',
-    userName:state.currentUser?state.currentUser.name:'Admin Test',
-    rank:state.currentUser?state.currentUser.rank:'',
-    vessel:state.currentUser?state.currentUser.vessel:'',
-    docId:quiz.docId,score,passed,
-    total:quiz.questions.length,
-    correct,
-    date:new Date().toISOString().split('T')[0],
-    answers:state.userAnswers
-  };
-  state.results.push(result);
-
-  if(state.currentUser){
-    const u=state.currentUser;
-    const doc=state.documents.find(d=>d.id===quiz.docId);
-    const manualCode=doc?doc.type:'';
+  // Metadata for the Results row + LMS payload. Score/Pass are decided by the
+  // server (gradeQuiz), not here — the browser never holds the answer key.
+  const u=state.currentUser;
+  const doc=quiz.doc;
+  const manualCode=doc?doc.type:'';
+  let meta={passMark:(doc&&doc.passPercent)||70,sessionId:state.sessionId||''};
+  if(u){
     const uid=u.empId||u.docId||'';
-    // PJF rollup: all manuals required for this rank+vessel that are now passed.
+    // PJF rollup from prior results (this attempt's row is written server-side).
     const required=getApplicableManuals(u.vessel,u.rank);
     const passedCodes=required.filter(code=>{
       const dc=getDocForManual(code,u.vessel);
       return dc && state.results.some(r=>r.userId===uid&&r.docId===dc.id&&r.passed);
     });
-    const pjfComplete=required.length>0&&passedCodes.length===required.length;
-    apiCall('saveResult',{
-      empId:u.empId||'',
-      docId:u.docId||'',
-      name:u.name||'',
-      rank:u.rank||'',
-      vessel:u.vessel||'',
-      manual:manualCode,
-      manualName:(MANUAL_TYPES[manualCode]||{}).name||manualCode,
-      score:score,
-      result:passed?'Pass':'Fail',
-      passMark:quiz.doc.passPercent||70,
-      questionsTotal:quiz.questions.length,
-      questionsCorrect:correct,
-      attempt:u.currentAttempt||1,
-      requiredManuals:required.join(','),
-      passedManuals:passedCodes.join(','),
-      pjfComplete:pjfComplete,
-      completedAt:new Date().toISOString(),
-      sessionId:state.sessionId||''
-    }).then(res=>{
-      if(res&&res.status==='denied') console.warn('Save result denied:',res.reason);
-      else if(res&&res.status==='error') console.warn('Save result API error:',res.message);
-    }).catch(e=>{
-      console.error('Save result error:',e);
-      alert('Score saved locally but could not sync to cloud. Check your connection.');
-    });
+    meta={
+      empId:u.empId||'', docId:u.docId||'', name:u.name||'', rank:u.rank||'', vessel:u.vessel||'',
+      manual:manualCode, manualName:(MANUAL_TYPES[manualCode]||{}).name||manualCode,
+      passMark:(doc&&doc.passPercent)||70, attempt:u.currentAttempt||1,
+      requiredManuals:required.join(','), passedManuals:passedCodes.join(','),
+      pjfComplete:required.length>0&&passedCodes.length===required.length,
+      completedAt:new Date().toISOString(), sessionId:state.sessionId||''
+    };
   }
 
-  showResultsModal(score,passed,correct,quiz.questions.length,timeTaken,review,quiz.doc);
+  let res;
+  try{ res=await apiPost('gradeQuiz',{quizToken:quiz.quizToken,answers:state.userAnswers,...meta}); }
+  catch(e){ alert('Could not submit the quiz. Check your connection and try again.'); return; }
+  if(res.status==='denied'){ alert(accessDeniedMsg(res.reason)); return; }
+  if(res.status!=='ok'){ alert(res.message==='quiz_expired'?'This quiz session expired. Please start the quiz again.':(res.message||'Could not grade the quiz.')); return; }
+
+  const score=res.score, passed=res.passed, correct=res.correct, total=res.total, review=res.review||[];
+  if(u){
+    // Local mirror so the PJF rollup and retake gating see this attempt immediately.
+    state.results.push({id:'r_'+Date.now(),userId:u.empId||u.docId||'',userName:u.name,rank:u.rank,vessel:u.vessel,docId:quiz.docId,score,passed,total,correct,date:new Date().toISOString().split('T')[0]});
+  }
+  showResultsModal(score,passed,correct,total,timeTaken,review,quiz.doc);
 }
 
 function showResultsModal(score,passed,correct,total,timeSec,review,doc){
