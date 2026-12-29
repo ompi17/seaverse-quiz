@@ -2085,6 +2085,7 @@ function renderQuestionBank(){
     <div class="toolbar">
       <h1 style="font-family:var(--font-d);font-size:26px;">Question Bank</h1>
       <div class="spacer"></div>
+      <button class="btn btn-secondary" onclick="publishBankToServer()" title="Upload every question (with its answer key) to the server so it can issue and grade quizzes"><i class="fas fa-cloud-arrow-up"></i> Publish bank to server</button>
       ${docFilter} ${typeFilter}
     </div>
     <p style="color:var(--text2);font-size:13px;margin-bottom:20px;">Showing ${qs.length} questions across ${new Set(qs.map(q=>q.docId)).size} document(s)</p>
@@ -2243,6 +2244,24 @@ async function persistBankBulk(docId,upserts,deleteIds){
     const res=await resp.json();
     if(res&&res.status==='error') console.warn('Persist bank API:',res.message);
   }catch(e){ console.error('Persist bank error:',e); }
+}
+
+// Admin: push the whole in-memory bank (seed + overrides, each with its answer
+// key) to the QuestionBank sheet so the server can issue and grade quizzes.
+// One-time migration for Feature B; safe to re-run (saveQuestions upserts by id).
+async function publishBankToServer(){
+  if(!state.adminToken){ alert('Please sign in as admin first.'); return; }
+  const qs=state.questions||[];
+  if(!qs.length){ alert('No questions loaded to publish.'); return; }
+  if(!confirm('Upload all '+qs.length+' questions (with answer keys) to the server bank?\n\nThis makes the sheet the source of truth for server-side grading.'))return;
+  const byDoc={};
+  qs.forEach(q=>{ (byDoc[q.docId]=byDoc[q.docId]||[]).push({...q,id:q.id,docId:q.docId}); });
+  let done=0;
+  for(const docId of Object.keys(byDoc)){
+    await persistBankBulk(docId,byDoc[docId],[]);
+    done+=byDoc[docId].length;
+  }
+  alert('Uploaded '+done+' questions across '+Object.keys(byDoc).length+' document(s) to the server bank.');
 }
 
 // Load saved overrides from the Sheet and apply them over the seed bank by id:
