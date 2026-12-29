@@ -418,6 +418,21 @@ async function apiPost(action, body={}){
 // inside the reference popup; this global is separate and does not clash.)
 function $(id){return document.getElementById(id);}
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+// Candidate access gating (inert until ACCESS_ENFORCED=1 on the backend).
+function accessDeniedMsg(reason){
+  return reason==='not_provisioned' ? 'This ID is not enrolled for the PJF quiz. Please contact your administrator to be provisioned.'
+    : reason==='disabled' ? 'Your access has been disabled. Please contact your administrator.'
+    : reason==='expired' ? 'Your access validity has expired. Please contact your administrator.'
+    : reason==='no_attempts' ? 'You have used all your allowed attempts. Please contact your administrator.'
+    : 'Access denied. Please contact your administrator.';
+}
+// A found lookup mints a one-time session the backend binds result writes to; a
+// freshly registered seafarer has none yet, so re-look-up to obtain one.
+async function ensureSession(empId,docId){
+  try{ const d=await apiCall('lookup',{empId:empId||'',docId:docId||''});
+    if(d&&d.status==='found'&&d.sessionId) state.sessionId=d.sessionId;
+  }catch(e){}
+}
 
 // ============================================================
 //  STATE
@@ -428,6 +443,7 @@ let state = {
   lang:'en',
   seafarerOnly:false,
   currentUser:null,
+  sessionId:null,
   loginField:'',
   loginValue:'',
   returningData:null,
@@ -2575,7 +2591,9 @@ async function lookupUser(){
     document.getElementById('loginLoading').classList.remove('show');
     document.getElementById('loginBtn').disabled=false;
 
-    if(data.status==='not_found'){
+    if(data.status==='denied'){
+      alert(accessDeniedMsg(data.reason));
+    } else if(data.status==='not_found'){
       state.loginField=empId?'empId':'docId';
       state.loginValue=empId||docId;
       state.view='register';
@@ -2583,6 +2601,7 @@ async function lookupUser(){
       renderMain();
     } else if(data.status==='found'){
       const u=data.user;
+      state.sessionId=data.sessionId||null;
       state.returningData=data;
       state.loginField=empId?'empId':'docId';
       state.loginValue=empId||docId;
@@ -2727,6 +2746,7 @@ async function restartQuizzes(){
 
   try{
     const res=await apiCall('restart',{empId:u.empId,docId:u.docId});
+    if(res.status==='denied'){ alert(accessDeniedMsg(res.reason)); return; }
     if(res.status==='error'){
       alert(res.message||'Restart failed. Please try again.');
       return;
@@ -2808,6 +2828,12 @@ async function registerUser(){
 
   try{
     const res=await apiCall('register',{empId,docId,name,rank,vesselType:vessel,division});
+    if(res.status==='denied'){
+      document.getElementById('regLoading').classList.remove('show');
+      document.getElementById('regBtn').disabled=false;
+      alert(accessDeniedMsg(res.reason));
+      return;
+    }
     if(res.status==='error'){
       document.getElementById('regLoading').classList.remove('show');
       document.getElementById('regBtn').disabled=false;
@@ -2826,6 +2852,7 @@ async function registerUser(){
   document.getElementById('regBtn').disabled=false;
 
   state.lang='en';
+  await ensureSession(empId,docId);   // bind result writes under enforcement
   state.currentUser={name,rank,empId,docId,vessel,division,currentAttempt:1};
   state.view='myquizzes';
   renderSidebar();
@@ -3400,9 +3427,11 @@ function submitQuiz(){
       requiredManuals:required.join(','),
       passedManuals:passedCodes.join(','),
       pjfComplete:pjfComplete,
-      completedAt:new Date().toISOString()
+      completedAt:new Date().toISOString(),
+      sessionId:state.sessionId||''
     }).then(res=>{
-      if(res&&res.status==='error') console.warn('Save result API error:',res.message);
+      if(res&&res.status==='denied') console.warn('Save result denied:',res.reason);
+      else if(res&&res.status==='error') console.warn('Save result API error:',res.message);
     }).catch(e=>{
       console.error('Save result error:',e);
       alert('Score saved locally but could not sync to cloud. Check your connection.');
@@ -3602,16 +3631,24 @@ async function startLmsLaunch(){
   renderSidebar(); renderMain();
   try{
     const data=await apiCall('lookup',{empId:L.empId||'',docId:L.docId||''});
-    if(data.status==='found'){
+    if(data.status==='denied'){
+      alert(accessDeniedMsg(data.reason));
+      state.view='login';
+    } else if(data.status==='found'){
+      state.sessionId=data.sessionId||null;
       state.returningData=data;
       state.loginField=L.empId?'empId':'docId';
       state.loginValue=L.empId||L.docId;
       state.view='returning';
     } else if(L.rank&&L.vessel){
       const division=(RANKS.find(r=>r.id===L.rank)||{}).division||'';
-      try{ await apiCall('register',{empId:L.empId||'',docId:L.docId||'',name:L.name||'LMS User',rank:L.rank,vesselType:L.vessel,division}); }catch(e){ console.error('LMS auto-provision failed:',e); }
-      state.currentUser={name:L.name||'LMS User',rank:L.rank,empId:L.empId||'',docId:L.docId||'',vessel:L.vessel,division,currentAttempt:1};
-      state.view='myquizzes';
+      let rr=null; try{ rr=await apiCall('register',{empId:L.empId||'',docId:L.docId||'',name:L.name||'LMS User',rank:L.rank,vesselType:L.vessel,division}); }catch(e){ console.error('LMS auto-provision failed:',e); }
+      if(rr&&rr.status==='denied'){ alert(accessDeniedMsg(rr.reason)); state.view='login'; }
+      else {
+        await ensureSession(L.empId,L.docId);
+        state.currentUser={name:L.name||'LMS User',rank:L.rank,empId:L.empId||'',docId:L.docId||'',vessel:L.vessel,division,currentAttempt:1};
+        state.view='myquizzes';
+      }
     } else {
       // Unknown seafarer and the LMS did not supply rank/vessel → manual form,
       // prefilled with whatever id was passed.
